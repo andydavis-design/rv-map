@@ -1,0 +1,297 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>2026 Rateable Value Map</title>
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"/>
+<link rel="stylesheet" href="https://unpkg.com/leaflet.markercluster@1.5.3/dist/MarkerCluster.css"/>
+<link rel="stylesheet" href="https://unpkg.com/leaflet.markercluster@1.5.3/dist/MarkerCluster.Default.css"/>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif; display: flex; height: 100vh; }
+
+  #sidebar {
+    width: 300px; min-width: 300px; background: #1e1e2e; color: #cdd6f4;
+    display: flex; flex-direction: column; padding: 16px; gap: 12px; overflow-y: auto;
+  }
+  #sidebar h1 { font-size: 15px; font-weight: 700; color: #cba6f7; }
+  #sidebar h2 { font-size: 12px; font-weight: 600; color: #a6adc8; text-transform: uppercase; letter-spacing: 0.05em; }
+
+  .card { background: #2a2a3e; border-radius: 8px; padding: 12px; }
+
+  .filter-group label { display: flex; align-items: center; gap: 8px; padding: 6px 0; cursor: pointer; font-size: 13px; }
+  .filter-group input[type=checkbox] { accent-color: #cba6f7; width: 14px; height: 14px; }
+
+  #stats-panel { font-size: 12px; }
+  .stat-row { display: flex; justify-content: space-between; align-items: center; padding: 3px 0; border-bottom: 1px solid #313244; }
+  .stat-row:last-child { border-bottom: none; }
+  .stat-label { color: #a6adc8; display: flex; align-items: center; gap: 6px; }
+  .stat-val { color: #cdd6f4; font-weight: 500; }
+
+  #search-box {
+    width: 100%; padding: 7px 10px; border-radius: 6px;
+    border: 1px solid #45475a; background: #313244; color: #cdd6f4; font-size: 13px;
+  }
+  #search-box:focus { outline: none; border-color: #cba6f7; }
+
+  #result-count { font-size: 12px; color: #a6adc8; }
+
+  #map { flex: 1; }
+
+  .rv-popup { font-family: -apple-system, sans-serif; min-width: 200px; }
+  .rv-popup h3 { font-size: 13px; margin-bottom: 6px; color: #1e1e2e; }
+  .rv-popup table { width: 100%; border-collapse: collapse; font-size: 12px; }
+  .rv-popup td { padding: 3px 0; }
+  .rv-popup td:first-child { color: #666; padding-right: 10px; }
+  .rv-popup td:last-child { font-weight: 500; text-align: right; }
+  .rv-popup .rate-big { font-size: 18px; font-weight: 700; color: #1e1e2e; }
+</style>
+</head>
+<body>
+
+<div id="sidebar">
+  <h1>2026 Rateable Value Map</h1>
+  <p style="font-size:12px;color:#a6adc8">Offices - England &amp; Wales. Pan/zoom to load data.</p>
+
+  <div class="card">
+    <h2 style="margin-bottom:8px">Search</h2>
+    <input id="search-box" type="text" placeholder="Town, postcode or address...">
+  </div>
+
+  <div class="card filter-group">
+    <h2 style="margin-bottom:8px">Size band (m²)</h2>
+    <label><input type="checkbox" value="0-25"   checked> <span style="width:10px;height:10px;border-radius:50%;background:#f38ba8;display:inline-block"></span> 0 - 25 m²</label>
+    <label><input type="checkbox" value="25-50"  checked> <span style="width:10px;height:10px;border-radius:50%;background:#fab387;display:inline-block"></span> 25 - 50 m²</label>
+    <label><input type="checkbox" value="50-100" checked> <span style="width:10px;height:10px;border-radius:50%;background:#a6e3a1;display:inline-block"></span> 50 - 100 m²</label>
+    <label><input type="checkbox" value="100+"   checked> <span style="width:10px;height:10px;border-radius:50%;background:#89b4fa;display:inline-block"></span> 100+ m²</label>
+  </div>
+
+  <div class="card">
+    <h2 style="margin-bottom:8px">Viewport stats</h2>
+    <div id="stats-panel"><p style="font-size:12px;color:#a6adc8">Pan map to load stats</p></div>
+  </div>
+
+  <div class="card">
+    <span id="result-count">-</span>
+  </div>
+
+  <div style="margin-top:auto;font-size:11px;color:#585b70">
+    Source: VOA 2026 Rating List (baseline epoch 0002)<br>
+    AVD: 1 April 2024
+  </div>
+</div>
+
+<div id="map"></div>
+
+<script src="https://accounts.google.com/gsi/client"></script>
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+<script src="https://unpkg.com/leaflet.markercluster@1.5.3/dist/leaflet.markercluster.js"></script>
+<script>
+// ── CONFIG ────────────────────────────────────────────────────────────────────
+const PROJECT   = 'rv-map-489119';
+const CLIENT_ID = '954432055863-5p5ncb635vb17a5dfqugs06qe6m55jpi.apps.googleusercontent.com';
+
+// ── AUTH ──────────────────────────────────────────────────────────────────────
+let accessToken = null;
+let tokenClient = null;
+
+function ensureSignedIn() {
+  return new Promise(resolve => {
+    if (accessToken) { resolve(); return; }
+    if (!tokenClient) {
+      tokenClient = google.accounts.oauth2.initTokenClient({
+        client_id: CLIENT_ID,
+        scope: 'https://www.googleapis.com/auth/bigquery.readonly',
+        callback: response => {
+          if (response.error) return;
+          accessToken = response.access_token;
+          resolve();
+        },
+      });
+    }
+    tokenClient.requestAccessToken();
+  });
+}
+
+// Silently refresh every 45 minutes
+setInterval(() => {
+  if (tokenClient && accessToken) tokenClient.requestAccessToken({ prompt: '' });
+}, 45 * 60 * 1000);
+
+// ── BIGQUERY ──────────────────────────────────────────────────────────────────
+async function bqQuery(sql, params = []) {
+  await ensureSignedIn();
+  const body = { query: sql, useLegacySql: false, location: 'EU', timeoutMs: 20000 };
+  if (params.length) body.queryParameters = params;
+
+  const res = await fetch(
+    `https://bigquery.googleapis.com/bigquery/v2/projects/${PROJECT}/queries`,
+    {
+      method: 'POST',
+      headers: { 'Authorization': `Bearer ${accessToken}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    }
+  );
+
+  if (res.status === 401) {
+    accessToken = null;
+    return bqQuery(sql, params); // retry after re-auth
+  }
+
+  const data = await res.json();
+  if (data.error) throw new Error(data.error.message);
+  if (!data.jobComplete) throw new Error('Query timed out - try zooming in further');
+
+  const fields = (data.schema?.fields || []).map(f => f.name);
+  return (data.rows || []).map(row => {
+    const obj = {};
+    row.f.forEach((cell, i) => { obj[fields[i]] = cell.v; });
+    return obj;
+  });
+}
+
+function bqFloat(name, value) {
+  return { name, parameterType: { type: 'FLOAT64' }, parameterValue: { value: String(value) } };
+}
+
+// ── MAP ───────────────────────────────────────────────────────────────────────
+const BAND_COLOURS = { '0-25': '#f38ba8', '25-50': '#fab387', '50-100': '#a6e3a1', '100+': '#89b4fa' };
+
+const map = L.map('map').setView([52.5, -1.5], 7);
+L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
+  attribution: '© OpenStreetMap contributors', maxZoom: 19
+}).addTo(map);
+
+const clusters = L.markerClusterGroup({ maxClusterRadius: 40, chunkedLoading: true });
+map.addLayer(clusters);
+
+let loadTimer;
+let currentMarkers = {};
+
+map.on('moveend zoomend', () => { clearTimeout(loadTimer); loadTimer = setTimeout(loadData, 400); });
+document.querySelectorAll('.filter-group input').forEach(cb => cb.addEventListener('change', loadData));
+
+document.getElementById('search-box').addEventListener('keydown', async e => {
+  if (e.key !== 'Enter') return;
+  const q = e.target.value.trim();
+  if (!q) return;
+  const r = await fetch(`https://nominatim.openstreetmap.org/search?format=json&q=${encodeURIComponent(q + ', UK')}&limit=1`);
+  const results = await r.json();
+  if (results.length) map.setView([+results[0].lat, +results[0].lon], 15);
+});
+
+function markerIcon(band) {
+  const c = BAND_COLOURS[band] || '#cdd6f4';
+  return L.divIcon({
+    html: `<div style="background:${c};border:2px solid rgba(0,0,0,0.3);border-radius:50%;width:14px;height:14px"></div>`,
+    className: '', iconSize: [14, 14], iconAnchor: [7, 7],
+  });
+}
+
+function makePopup(p) {
+  const rv         = parseFloat(p.rv) || 0;
+  const rate       = parseFloat(p.rate_pm2) || 0;
+  const area       = parseFloat(p.area_m2) || 0;
+  const multiplier = rv < 51000 ? 43.2 : rv < 500000 ? 48.0 : 50.8;
+  const bill       = Math.round(rv * multiplier / 100).toLocaleString();
+  return `<div class="rv-popup">
+    <h3>${p.prop_name || '(unnamed)'}</h3>
+    <div class="rate-big">£${rate.toFixed(2)}/m²</div>
+    <table style="margin-top:8px">
+      <tr><td>Address</td><td>${p.street || ''}, ${p.postcode || ''}</td></tr>
+      <tr><td>Town</td><td>${p.town || ''}</td></tr>
+      <tr><td>Area</td><td>${area.toFixed(1)} m² (${p.size_band})</td></tr>
+      <tr><td>RV</td><td>£${rv.toLocaleString()}</td></tr>
+      <tr><td>Est. rates bill</td><td>£${bill}/yr</td></tr>
+      <tr><td>Multiplier</td><td>${multiplier}p</td></tr>
+      <tr><td>LA</td><td>${p.ba_name || ''}</td></tr>
+    </table>
+  </div>`;
+}
+
+async function loadData() {
+  if (!map) return;
+  if (map.getZoom() < 13) {
+    document.getElementById('result-count').textContent = 'Zoom in to level 13+ to load individual offices';
+    return;
+  }
+
+  const b     = map.getBounds();
+  const bands = [...document.querySelectorAll('.filter-group input:checked')].map(cb => cb.value);
+  if (!bands.length) { clusters.clearLayers(); currentMarkers = {}; return; }
+
+  const bandIn = bands.map(b => `'${b}'`).join(',');
+  const params = [
+    bqFloat('sw_lat', b.getSouth()), bqFloat('sw_lon', b.getWest()),
+    bqFloat('ne_lat', b.getNorth()), bqFloat('ne_lon', b.getEast()),
+  ];
+
+  try {
+    document.getElementById('result-count').textContent = 'Loading...';
+
+    const rows = await bqQuery(`
+      SELECT assessment_ref, prop_name, street, town, postcode,
+             area_m2, rv, rate_pm2, size_band, lat, lon, ba_name
+      FROM \`${PROJECT}.rv_map.offices\`
+      WHERE lat IS NOT NULL
+        AND lat BETWEEN @sw_lat AND @ne_lat
+        AND lon BETWEEN @sw_lon AND @ne_lon
+        AND size_band IN (${bandIn})
+      LIMIT 2000`, params);
+
+    const newIds = new Set(rows.map(r => r.assessment_ref));
+    for (const [id, m] of Object.entries(currentMarkers)) {
+      if (!newIds.has(id)) { clusters.removeLayer(m); delete currentMarkers[id]; }
+    }
+
+    rows.forEach(p => {
+      if (currentMarkers[p.assessment_ref]) return;
+      const lat = parseFloat(p.lat), lon = parseFloat(p.lon);
+      if (!lat || !lon) return;
+      const m = L.marker([lat, lon], { icon: markerIcon(p.size_band) })
+        .bindPopup(makePopup(p), { maxWidth: 280 });
+      clusters.addLayer(m);
+      currentMarkers[p.assessment_ref] = m;
+    });
+
+    const limitNote = rows.length === 2000 ? ' (limit reached - zoom in for more)' : '';
+    document.getElementById('result-count').textContent =
+      `${rows.length.toLocaleString()} offices in view${limitNote}`;
+
+  } catch (e) {
+    document.getElementById('result-count').textContent = `Error: ${e.message}`;
+    console.error(e);
+  }
+
+  loadStats(b);
+}
+
+async function loadStats(b) {
+  try {
+    const rows = await bqQuery(`
+      SELECT size_band, COUNT(*) AS count, ROUND(AVG(rate_pm2), 2) AS avg_rate
+      FROM \`${PROJECT}.rv_map.offices\`
+      WHERE lat IS NOT NULL
+        AND lat BETWEEN @sw_lat AND @ne_lat
+        AND lon BETWEEN @sw_lon AND @ne_lon
+      GROUP BY size_band ORDER BY size_band`, [
+      bqFloat('sw_lat', b.getSouth()), bqFloat('sw_lon', b.getWest()),
+      bqFloat('ne_lat', b.getNorth()), bqFloat('ne_lon', b.getEast()),
+    ]);
+
+    const el = document.getElementById('stats-panel');
+    if (!rows.length) { el.innerHTML = '<p style="font-size:12px;color:#a6adc8">No data in view</p>'; return; }
+    el.innerHTML = rows.map(r => `
+      <div class="stat-row">
+        <span class="stat-label">
+          <span style="background:${BAND_COLOURS[r.size_band]||'#cdd6f4'};display:inline-block;width:8px;height:8px;border-radius:50%"></span>
+          ${r.size_band} m²
+        </span>
+        <span class="stat-val">£${r.avg_rate}/m² &nbsp;<span style="color:#a6adc8;font-weight:400">(${parseInt(r.count).toLocaleString()})</span></span>
+      </div>`).join('');
+  } catch(e) { console.error('Stats error:', e); }
+}
+</script>
+</body>
+</html>
